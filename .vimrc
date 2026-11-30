@@ -1582,7 +1582,7 @@ function! s:on_lsp_buffer_enabled() abort
         augroup lsp_format_on_save
             autocmd! * <buffer>
             autocmd BufWritePre <buffer> LspDocumentFormatSync
-            autocmd BufWritePre <buffer> LspCodeActionSync source.organizeImports
+            autocmd BufWritePre <buffer> call execute('LspCodeActionSync source.organizeImports')
         augroup END
     endif
 endfunction
