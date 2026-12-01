@@ -1031,6 +1031,10 @@ command! -range -bang -nargs=* Align call s:align(<line1>, <line2>, <bang>0, <f-
 function! s:git_log(file, args) abort
     let top = systemlist('git -C ' . shellescape(expand('%:p:h')) . ' rev-parse --show-toplevel')
     if v:shell_error
+        " e.g. .git/COMMIT_EDITMSG of `git commit`: fall back to the cwd
+        let top = systemlist('git rev-parse --show-toplevel')
+    endif
+    if v:shell_error
         echohl ErrorMsg | echomsg 'GitLog: ' . join(top) | echohl None
         return
     endif
