@@ -1038,63 +1038,110 @@ function! s:git_log(file, args) abort
         echohl ErrorMsg | echomsg 'GitLog: ' . join(top) | echohl None
         return
     endif
-    let show = {'dir': top[0], 'path': a:file ? expand('%:p') : '', 'paths': {}, 'buf': -1, 'hash': ''}
-    let git = ['git', '-C', show.dir, '-c', 'core.quotePath=false']
-    let follow = empty(show.path) ? [] : ['--follow', '--', show.path]
-    " colored only to tell the refs from a subject starting with (
-    let raw = systemlist(join(map(git + ['lg', '--color=always'] + a:args + follow, 'shellescape(v:val)')))
-    if v:shell_error
-        echohl ErrorMsg | echomsg 'GitLog: ' . join(raw) | echohl None
-        return
-    endif
-    if !empty(show.path)
-        " the paths of the file in each commit, to show the diff before a rename
-        let hash = ''
-        for line in systemlist(join(map(git + ['log'] + a:args + ['--format=%x09%h', '--name-status'] + follow, 'shellescape(v:val)')))
-            if line =~# '^\t'
-                let hash = line[1 :]
-            elseif line =~# '\t'
-                let show.paths[hash] = split(line, '\t')[1 :]
-            endif
-        endfor
-    endif
-    let lines = map(copy(raw), {_, l -> substitute(l, '\e\[[0-9;]*m', '', 'g')})
+    let log = {'dir': top[0], 'path': a:file ? expand('%:p') : '', 'paths': {}, 'diffbuf': -1, 'hash': '', 'args': a:args, 'commits': 0, 'more': 0}
+    let git = ['git', '-C', log.dir, '-c', 'core.quotePath=false']
+    let log.run = {args -> systemlist(join(map(git + args, 'shellescape(v:val)')))}
+    let log.follow = empty(log.path) ? [] : ['--follow', '--', log.path]
+    let log.paging = empty(filter(copy(a:args), 'v:val =~# "^\\%(-\\d\\+\\|-n\\|--max-count\\|--skip\\)"'))
     tabnew
     setlocal buftype=nofile bufhidden=wipe noswapfile nowrap
-    call setline(1, lines)
-    " highlight the format of `git lg`
     syntax match gitLogHash /^[*|\/\\_ .-]*\zs\x\{7,}/ nextgroup=gitLogDate skipwhite
     syntax match gitLogDate /\[[^]]*\]/ contained
     syntax match gitLogRelDate /(\%(\d\+ \a\+,\? \)\+ago)\ze <[^>]*>$/
     syntax match gitLogAuthor /<[^>]*>$/
+    syntax match gitLogMore /^\.\.\. .*$/
+    syntax match gitLogLocal /^[|\/\\ _.-]*[=+] .*$/
     highlight default link gitLogHash Identifier
     highlight default link gitLogDate Constant
     highlight default link gitLogRefs Special
     highlight default link gitLogRelDate Comment
     highlight default link gitLogAuthor Type
+    highlight default link gitLogMore Comment
+    highlight default link gitLogLocal WarningMsg
     " the refs are colored inside the parens, a subject is not
     call prop_type_add('gitLogRefs', {'bufnr': bufnr(), 'highlight': 'gitLogRefs'})
-    for [i, l] in items(raw)
-        let p = match(l, '(\e\[')
-        if p >= 0
-            let col = strlen(substitute(l[: p], '\e\[[0-9;]*m', '', 'g'))
-            let end = matchend(lines[i], '([^)]*)', col - 1)
-            call prop_add(i + 1, col, {'type': 'gitLogRefs', 'length': end - col + 1})
+    let err = s:git_log_page(log, 1000)
+    if log.commits == 0
+        bwipeout!
+        echohl ErrorMsg | echomsg 'GitLog: ' . (empty(err) ? 'no commits' : err) | echohl None
+        return
+    endif
+    " the changes not committed yet, above HEAD like gitv:
+    " `=` is unstaged (git diff), `+` is staged (git diff --cached), so `+` goes first and `=` above it
+    let head = max([match(getline(1, '$'), '^[^(]*(HEAD\>'), 0]) + 1
+    let graph = matchstr(getline(head), '^[|/\\ _.-]*\*')
+    let tail = empty(log.path) ? [] : ['--', log.path]
+    let msgs = {'+': 'Local changes checked in to index but not committed.', '=': 'Local uncommitted changes, not checked in to index.'}
+    for mark in ['+', '=']
+        call log.run(['diff', '--quiet'] + (mark ==# '+' ? ['--cached'] : []) + tail)
+        if v:shell_error == 1
+            call append(head - 1, substitute(graph, '\*$', mark, '') . ' ' . msgs[mark])
         endif
     endfor
-    let b:git_log = show
+    let b:git_log = log
     nnoremap <buffer> <silent> <CR> :<C-u>call <SID>git_log_show()<CR>
-    nnoremap <buffer> <silent> q :<C-u>tabclose<CR>
     call s:git_log_show()
 endfunction
 
+" append n commits after the shown ones, and the line to load more if there may be more
+function! s:git_log_page(log, n) abort
+    let log = a:log
+    let page = log.paging ? ['--skip=' . log.commits, '-' . a:n] : []
+    if !empty(log.path)
+        " the paths of the file in each commit, to show the diff before a rename
+        let hash = ''
+        for line in log.run(['log', '--abbrev=7'] + log.args + page + ['--format=%x09%h', '--name-status'] + log.follow)
+            if line =~# '^\t'
+                let hash = line[1 :]
+            elseif line =~# '\t'
+                let log.paths[hash] = split(line, '\t')[1 :]
+            endif
+        endfor
+    endif
+    " --color=always is only for telling the refs from a subject starting with (
+    let raw = log.run(['log', '--graph', '--color=always', '--abbrev=7', '--date=format-local:%Y-%m-%d %H:%M', '--format=%h [%ad]%C(auto)%d%C(reset) %s (%cr) <%an>'] + log.args + page + log.follow)
+    let err = v:shell_error ? join(raw) : ''
+    if log.more
+        $delete _
+        let log.more = 0
+    endif
+    if !empty(err) || empty(raw)
+        return err
+    endif
+    let lines = substitute(join(raw, "\n"), '\e\[[0-9;]*m', '', 'g')->split("\n", 1)
+    let base = log.commits ? line('$') : 0
+    call setline(base + 1, lines)
+    for m in matchstrlist(raw, '(\e\[')
+        let col = strlen(substitute(raw[m.idx][: m.byteidx], '\e\[[0-9;]*m', '', 'g'))
+        let end = matchend(lines[m.idx], '([^)]*)', col - 1)
+        call prop_add(base + m.idx + 1, col, {'type': 'gitLogRefs', 'length': end - col + 1})
+    endfor
+    let n = len(matchstrlist(lines, '^[|/\\ _.-]*\*'))
+    let log.commits += n
+    let log.more = log.paging && n >= a:n
+    if log.more
+        call append('$', printf('... %d commits shown. <CR> here to load more', log.commits))
+    endif
+    return ''
+endfunction
+
 function! s:git_log_show() abort
-    let show = b:git_log
-    let hash = getline('.')->matchstr('^[*|/\\_ .-]*\zs\x\{7,}')
-    if empty(hash) || hash ==# show.hash && bufwinid(show.buf) >= 0
+    let log = b:git_log
+    if log.more && line('.') == line('$')
+        let lnum = line('.')
+        let err = s:git_log_page(log, 10000)
+        if !empty(err)
+            echohl ErrorMsg | echomsg 'GitLog: ' . err | echohl None
+        endif
+        call cursor(lnum, 1)
         return
     endif
-    if bufwinid(show.buf) < 0
+    let local = getline('.')->matchstr('^[|/\\ _.-]*\zs[=+]\ze ')
+    let hash = empty(local) ? getline('.')->matchstr('^[*|/\\_ .-]*\zs\x\{7,}') : ''
+    if empty(local) && (empty(hash) || hash ==# log.hash && bufwinid(log.diffbuf) >= 0)
+        return
+    endif
+    if bufwinid(log.diffbuf) < 0
         " (re)open the diff window, e.g. after it was closed or replaced by gf
         execute winnr('l') != winnr() ? 'wincmd l | enew' : 'rightbelow vnew'
         setlocal buftype=nofile bufhidden=wipe noswapfile syntax=git
@@ -1103,17 +1150,22 @@ function! s:git_log_show() abort
         let &l:foldexpr = "getline(v:lnum) =~# '^diff ' ? '>1' : '='"
         " gf on a/{file} or b/{file} opens {file} in the work tree
         let &l:includeexpr = "substitute(v:fname, '^[ab]/', '', '')"
-        let &l:path = escape(show.dir, ' ,')
-        let show.buf = bufnr()
+        let &l:path = escape(log.dir, ' ,')
+        let log.diffbuf = bufnr()
         wincmd p
     endif
-    let show.hash = hash
-    let paths = empty(show.path) ? [] : ['--'] + get(show.paths, hash, [show.path])
-    let cmd = ['git', '-C', show.dir, '-c', 'core.quotePath=false', 'show', '--no-color', hash] + paths
-    call deletebufline(show.buf, 1, '$')
-    call setbufline(show.buf, 1, systemlist(join(map(cmd, 'shellescape(v:val)'))))
-    call win_execute(bufwinid(show.buf), 'normal! gg')
+    let log.hash = hash
+    if empty(local)
+        let lines = log.run(['show', '--no-color', hash] + (empty(log.path) ? [] : ['--'] + get(log.paths, hash, [log.path])))
+    else
+        " not cached, since the changes may be different at every <CR>
+        let lines = log.run(['diff', '--no-color'] + (local ==# '+' ? ['--cached'] : []) + (empty(log.path) ? [] : ['--', log.path]))
+    endif
+    call deletebufline(log.diffbuf, 1, '$')
+    call setbufline(log.diffbuf, 1, lines)
+    call win_execute(bufwinid(log.diffbuf), 'normal! gg')
 endfunction
+
 function! s:git_log_foldtext() abort
     let lines = getline(v:foldstart, v:foldend)
     let file = lines[0]->matchstr(' b/\zs.*$')
